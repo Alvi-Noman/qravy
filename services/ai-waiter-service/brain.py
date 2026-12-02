@@ -3096,6 +3096,34 @@ def _off_menu_facts(asks: List[Tuple[str, str]], index: MenuIndex, orderable: Di
     return facts
 
 
+def _named_unavailable_facts(transcript: str, understood: Optional[Dict[str, Any]], index: MenuIndex,
+                             orderable: Dict[str, bool]) -> List[str]:
+    """A dish the guest named that IS on the menu but can't be ordered now: its exact reason, and the closest that CAN
+    ("পরোটা" switched off at 9:49 got "পরোটা এখন পাওয়া যাচ্ছে না।" and nothing else — a dead end, Nov 21)."""
+    named = list(_dishes_named(transcript, index, limit=3))
+    for d in (understood or {}).get("dishes") or []:
+        name = str(d.get("name") or "") if isinstance(d, dict) else ""
+        x = index.resolve(None, name) if name and _on_this_menu(name, index) else None
+        if x is not None and all(index.item_id(x) != index.item_id(n) for n in named):
+            named.append(x)
+    out = []
+    for it in named[:3]:
+        iid = index.item_id(it)
+        if orderable.get(iid, True):
+            continue
+        near = [x for x in _nearest_on_menu(str(it.get("name") or ""), kind_text(it), index, orderable, limit=8)
+                if index.item_id(x) != iid and orderable.get(index.item_id(x), True)][:3]
+        head = (f"ASKED FOR, NOT ORDERABLE NOW: {index.ref(it)} {it.get('name')} — "
+                f"{it.get('unavailableReason') or 'it cannot be ordered right now'} Say that in its own terms")
+        if near:
+            out.append(f"{head}, then offer the closest that CAN be ordered now: "
+                       + "; ".join(f"{index.ref(x)} {x.get('name')} ({_money(x.get('price'))})" for x in near)
+                       + ". Never add one unless the guest says yes.")
+        else:
+            out.append(f"{head}, and ask what else they'd like (nothing like it can be ordered now).")
+    return out
+
+
 def _sounds_available(reply: str, asked: str) -> bool:
     """The reply talks about a dish the menu doesn't have as if it had it (a sentence with it and no "no" in it)."""
     k = _norm(asked)
@@ -5527,6 +5555,11 @@ def _period_menu_reply(transcript: str, index: MenuIndex, orderable: Dict[str, b
         return closing(text + "।"), cards(breads + mains + dals), "period_menu"
     if set_for:
         lead = set_main or set_rest
+        if breakfast:
+            # (no bread on: the dishes first, the dals and bhajis after — "বুটের ডাল, মুগ ডাল, ভাজি আর ডিম ভাজি" left
+            # the নেহারি out, Nov 21)
+            lead = sorted(lead, key=lambda it: ("dal" in _guest_tokens(str(it.get("name") or "")),
+                                                bangla_meal.role(it) == "side", not is_signature(it)))
         with_it = _with_phrase(set_rest, bn, rice_too) if set_main or rice_too else ""
         if bn:
             verb = "চলছে" if is_now else ("চলে" if on_now else "পাওয়া যায়")
@@ -7744,16 +7777,17 @@ async def _reply(
                 # (an order of several dishes is the order flow's: "…দুটো পরোটা, দুটো সবজি আর দুটো লাচ্ছি" got the bhaji list)
                 and not ((_orders_now(transcript) or _said_quantity(transcript)) and _several_dishes(transcript, index))
                 else None)
+    # dishes the guest named that this menu doesn't have at all — said so, with the closest real ones (any stage: an
+    # order of a biryani and a pizza is half of it)
+    off_asks = _off_menu_asks(understood, index)
+    facts += _off_menu_facts(off_asks, index, orderable)
+    facts += _named_unavailable_facts(transcript, understood, index, orderable)
     other_kind = _not_this_version(transcript, index) if stage == "none" and not side_ans else None
     if stage == "none" and not side_ans:
         facts += _excluding_fact(transcript, index, orderable)  # ("ইলিশ বাদে আর কিছু নেই?" — in both flows)
         facts += _later_today_fact(asked_kind, index, orderable, list((menu_snapshot or {}).get("periods") or []),
                                    int(lt_now.group(1)) * 60 + int(lt_now.group(2)) if lt_now else None)
         facts += _which_one_fact(transcript, index, orderable)
-    # dishes the guest named that this menu doesn't have at all — said so, with the closest real ones (any stage: an
-    # order of a biryani and a pizza is half of it)
-    off_asks = _off_menu_asks(understood, index)
-    facts += _off_menu_facts(off_asks, index, orderable)
         if _WITH_WHAT.search(transcript):
             named_with = _dishes_named(transcript, index, limit=1) or [index.by_id[i] for i in list(asked_kind)[:1] if i in index.by_id]
             facts.append(f"The guest asks what to have WITH {named_with[0].get('name') if named_with else 'that'} — not whether "
@@ -7810,7 +7844,12 @@ async def _reply(
     # every general suggestion — "কিছু সাজেস্ট করেন", "ভালো কি আছে?", "কি নেওয়া যায়?", "খিদে পেয়েছে" — is "what's on now":
     # the time's answer (the owner's way), not a pick of the AI's; only a question with a condition goes on to the AI
     if (not period_menu and not at_time and not side_ans and stage in ("none", "readback") and lt
-            and not tstate.get("pending") and not profile.allergies and not off_asks and _general_pick_ask(transcript, index, kind_scope)):
+            and not tstate.get("pending") and not profile.allergies and not off_asks
+            and (_general_pick_ask(transcript, index, kind_scope)
+                 # "কি কি আছে আজকে?" — what there is TODAY / now is the time's answer, like "আজকে কি কি খাবার আছে?"
+                 # ("…আজকে খবরে?", খাবারে misheard, opened the bare menu, Nov 21); "মেনু দেখান" still opens the menu
+                 or (asks_overview(transcript) and not _SEE_MENU.search(transcript) and not kind_scope
+                     and re.search(r"আজ|এখন|\b(today|now|aaj|ajke|ekhon)\b", transcript, re.I)))):
         period_menu = _period_menu_reply("what can I eat now?", index, orderable, list((menu_snapshot or {}).get("periods") or []),
                                          int(lt.group(1)) * 60 + int(lt.group(2)), set(), lang,
                                          opening=list((restaurant or {}).get("opening") or []), in_tray=set(cart_qty))
@@ -9244,6 +9283,10 @@ async def _reply(
                          or (understood is not None and u_intent in ("recommend", "dish_question")))
         if not checkout_spoke and not asked_too:
             named_ids = {index.item_id(i) for i in _dishes_named(transcript, index, limit=6)}
+            # (and the dishes of a KIND they asked about in the same breath: "ভর্তা কি আছে? ভাত আরেকটা দিন" — the
+            # bhortas were cut as a pitch and the question went unanswered, Nov 21)
+            groups = set(bhorta_bhaji.asked(transcript))
+            named_ids |= set(asked_kind) | {index.item_id(i) for i in index.items if groups and bhorta_bhaji.group(i) in groups}
             cut = _strip_pitches(reply, {o["itemId"] for o in ops} | set(final_qty) | named_ids | which_ids, index)
             if cut != reply:
                 print("[brain] model pitch cut:", reply[:120])
